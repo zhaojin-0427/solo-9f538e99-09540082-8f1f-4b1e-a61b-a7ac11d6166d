@@ -3,13 +3,22 @@
 import json
 import time
 import uuid
+from dataclasses import dataclass
+from typing import BinaryIO
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
+from starlette.concurrency import run_in_threadpool
 
 from . import MAX_NARRATIONS, SAMPLE_RATE
-from .audio import AudioFormatError, mix, read_wav, write_wav
+from .audio import (
+    AudioFormatError,
+    PcmStream,
+    WavHeader,
+    build_mix_wav,
+    inspect_wav,
+)
 from .jobs import Job, JobStore
 from .schemas import Plan
 from .solver import (
@@ -60,17 +69,70 @@ def _load_plan(plan_raw: str) -> Plan:
         raise BadRequest(f"plan 内容不合法：{exc}") from exc
 
 
-async def _read_upload(file: UploadFile, label: str) -> bytes:
-    data = await file.read()
-    if not data:
+async def _inspect_upload(file: UploadFile, label: str) -> WavHeader:
+    """在后台线程中解析并校验一个上传 WAV 的头（不读取 PCM 数据）。"""
+    if file.size == 0:
         raise BadRequest(f"{label} 为空文件")
-    return data
+    try:
+        # 传入已知大小，让文件边界核对基于 multipart 解析器记录的字节数
+        return await run_in_threadpool(
+            inspect_wav, file.file, label=label, file_size=file.size
+        )
+    except AudioFormatError as exc:
+        raise BadRequest(str(exc)) from exc
+
+
+@dataclass
+class _Recording:
+    """一条已通过头校验的上传录音（保留临时文件，合成时才读 PCM）。"""
+
+    fp: BinaryIO
+    header: WavHeader
+    label: str
+
+
+def _render_mix(
+    original_fp: BinaryIO,
+    original_header: WavHeader,
+    overlay_sources: list[tuple[int, _Recording]],
+) -> bytes:
+    """在后台线程中分块读取原声与入选录音，合成并返回 WAV 字节。
+
+    传入的都是 multipart 解析得到的临时文件；这里在合成前 seek 到 data 块
+    起点，之后只顺序读取。未入选的录音不会出现在 ``overlay_sources`` 中，
+    它们的 PCM 数据从头到尾不会被读取。
+    """
+    original = PcmStream(original_fp, original_header, label="原声 WAV")
+    overlays = [
+        (start, PcmStream(rec.fp, rec.header, label=rec.label))
+        for start, rec in overlay_sources
+    ]
+    return build_mix_wav(original, original_header.frames, overlays)
 
 
 @app.post(
     "/api/mix",
     summary="上传素材并生成口述影像混音",
     status_code=201,
+    response_description="排程成功，返回任务 id、长/短版计数、清单与下载地址",
+    responses={
+        400: {
+            "description": (
+                "请求或素材不合法：plan 非法、文件数不匹配、WAV 头不是 "
+                "48kHz/16bit/单声道未压缩 PCM、文件被截断（含落选录音）等"
+            )
+        },
+        422: {
+            "description": (
+                "请求合法但排程无解；不会生成混音，也不会创建任务"
+            )
+        },
+        500: {
+            "description": (
+                "混音写出失败；不会创建任务，不会留下半成品可下载内容"
+            )
+        },
+    },
 )
 async def create_mix(
     plan: str = Form(
@@ -97,25 +159,34 @@ async def create_mix(
             "数量必须与 narrations 一一对应"
         )
 
-    try:
-        original_bytes = await _read_upload(original, "原声 WAV")
-        original_samples = read_wav(original_bytes, label="原声 WAV")
-    except AudioFormatError as exc:
-        raise BadRequest(str(exc)) from exc
+    # 第一步：只核对所有 WAV 的文件头与实际数据边界（含落选录音）。
+    # 这一步不读取任何 PCM 采样，也就能在排程前拒绝格式不符/数据不完整的文件。
+    original_header = await _inspect_upload(original, "原声 WAV")
+    total_length = original_header.frames
 
-    total_length = original_samples.size
-
-    clips: list[Clip] = []
-    long_arrays: list = []
-    short_arrays: list = []
+    long_recs: list[_Recording] = []
+    short_recs: list[_Recording] = []
     for i, narration in enumerate(spec.narrations, start=1):
-        try:
-            long_data = await _read_upload(long_files[i - 1], f"第 {i} 条长版")
-            short_data = await _read_upload(short_files[i - 1], f"第 {i} 条短版")
-            long_samples = read_wav(long_data, label=f"第 {i} 条口述长版")
-            short_samples = read_wav(short_data, label=f"第 {i} 条口述短版")
-        except AudioFormatError as exc:
-            raise BadRequest(str(exc)) from exc
+        long_recs.append(
+            _Recording(
+                fp=long_files[i - 1].file,
+                header=await _inspect_upload(long_files[i - 1], f"第 {i} 条口述长版"),
+                label=f"第 {i} 条口述长版",
+            )
+        )
+        short_recs.append(
+            _Recording(
+                fp=short_files[i - 1].file,
+                header=await _inspect_upload(short_files[i - 1], f"第 {i} 条口述短版"),
+                label=f"第 {i} 条口述短版",
+            )
+        )
+
+    # 第二步：用头里声明的采样数建排程输入（不再触碰 PCM）。
+    clips: list[Clip] = []
+    for i, narration in enumerate(spec.narrations, start=1):
+        long_frames = long_recs[i - 1].header.frames
+        short_frames = short_recs[i - 1].header.frames
 
         w_start = ms_to_samples(narration.window_start_ms)
         w_end = ms_to_samples(narration.window_end_ms)
@@ -125,10 +196,10 @@ async def create_mix(
                 f"{narration.window_end_ms}ms 超出原声长度 "
                 f"{total_length * 1000 // SAMPLE_RATE}ms（{total_length} 采样）"
             )
-        if long_samples.size > w_end - w_start and short_samples.size > w_end - w_start:
+        if long_frames > w_end - w_start and short_frames > w_end - w_start:
             raise BadRequest(
                 f"第 {i} 条口述（id={narration.id!r}）的窗口只有 "
-                f"{w_end - w_start} 采样，短版录音却有 {short_samples.size} 采样，"
+                f"{w_end - w_start} 采样，短版录音却有 {short_frames} 采样，"
                 "任何版本都无法完整放入"
             )
         clips.append(
@@ -136,12 +207,10 @@ async def create_mix(
                 id=narration.id,
                 window_start=w_start,
                 window_end=w_end,
-                long_samples=long_samples.size,
-                short_samples=short_samples.size,
+                long_samples=long_frames,
+                short_samples=short_frames,
             )
         )
-        long_arrays.append(long_samples)
-        short_arrays.append(short_samples)
 
     dialogue = [(d.start_ms, d.end_ms) for d in spec.dialogue]
     for j, (d_start, d_end) in enumerate(dialogue, start=1):
@@ -166,17 +235,29 @@ async def create_mix(
             },
         ) from exc
 
-    overlays = [
+    # 第三步：只为入选版本创建 PCM 读取流；落选录音的 data 块始终不读。
+    overlay_sources = [
         (
             item.start_sample,
-            long_arrays[item.index - 1]
+            long_recs[item.index - 1]
             if item.version == "long"
-            else short_arrays[item.index - 1],
+            else short_recs[item.index - 1],
         )
         for item in scheduled
     ]
-    mixed_samples = mix(original_samples, overlays)
-    mix_bytes = write_wav(mixed_samples)
+    try:
+        mix_bytes = await run_in_threadpool(
+            _render_mix, original.file, original_header, overlay_sources
+        )
+    except AudioFormatError as exc:
+        # 头校验已通过，但合成时读到不完整数据：仍按请求不合法处理
+        raise BadRequest(str(exc)) from exc
+    except Exception as exc:
+        # 成品写出失败：不建任务，避免留下不可下载或半成品的条目
+        raise HTTPException(
+            status_code=500,
+            detail={"error": "mix_generation_failed", "message": str(exc)},
+        ) from exc
 
     manifest_entries = [
         {
